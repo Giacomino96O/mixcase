@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mix in auto</title>
+<style>
+:root{color-scheme:dark;--bg:#0f1115;--card:#1b1f27;--ink:#f2f4f8;--dim:#9aa3b2;--acc:#1ed760}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:18px/1.45 system-ui,sans-serif;padding:20px;max-width:560px;margin-inline:auto}
+h1{font-size:26px;margin:0 0 16px}
+label{display:block;color:var(--dim);margin:14px 0 6px}
+input{width:100%;font-size:18px;padding:14px;border-radius:12px;border:1px solid #333;background:var(--card);color:var(--ink)}
+button{width:100%;min-height:72px;font-size:22px;font-weight:700;border:0;border-radius:18px;background:var(--card);color:var(--ink);margin-top:14px}
+button.main{background:var(--acc);color:#000}
+button:focus-visible{outline:3px solid #fff}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+#now{background:var(--card);border-radius:18px;padding:22px;min-height:140px}
+#kind{color:var(--acc);font-weight:700;font-size:16px}
+#title{font-size:26px;font-weight:700;margin:6px 0}
+#sub{color:var(--dim)}
+#msg{color:var(--dim);margin-top:16px;min-height:1.5em}
+small{color:var(--dim)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>Mix in auto</h1>
+
+<section id="setup" hidden>
+  <label for="cid">Client ID della tua app Spotify</label>
+  <input id="cid" autocomplete="off">
+  <small>Redirect URI da inserire su Spotify: <b id="ruri"></b></small>
+  <label for="topics">Argomenti podcast (separati da virgola)</label>
+  <input id="topics" value="notizie, storia, tecnologia">
+  <button class="main" id="login">Collega Spotify</button>
+</section>
+
+<section id="player" hidden>
+  <div id="now"><div id="kind">Pronto</div><div id="title">Premi "Nuovo mix"</div><div id="sub">Tieni aperto Spotify sul telefono</div></div>
+  <button class="main" id="mix">Nuovo mix</button>
+  <div class="row"><button id="toggle">Pausa / Play</button><button id="next">Avanti ⏭</button></div>
+  <button id="out">Impostazioni</button>
+</section>
+
+<p id="msg" role="status"></p>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const REDIRECT = location.origin + location.pathname;
+const SCOPES = 'user-top-read user-library-read user-read-playback-state user-modify-playback-state';
+const TRACKS_PER_EPISODE = 2;
+const ls = localStorage;
+const say = t => $('msg').textContent = t;
+
+// Alterna N brani e 1 episodio finché ci sono episodi; poi solo musica.
+function interleave(tracks, eps, n) {
+  const out = []; let t = 0, e = 0;
+  while (t < tracks.length || e < eps.length) {
+    for (let i = 0; i < n && t < tracks.length; i++) out.push(tracks[t++]);
+    if (e < eps.length) out.push(eps[e++]);
+  }
+  return out;
+}
+console.assert(interleave(['a','b','c','d'], ['X','Y'], 2).join('') === 'abXcdY', 'interleave');
+console.assert(interleave(['a'], ['X','Y'], 2).join('') === 'aXY', 'interleave short');
+
+const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.random() * (i + 1) | 0; [a[i], a[j]] = [a[j], a[i]]; } return a; };
+
+const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+
+async function login() {
+  const cid = $('cid').value.trim();
+  if (!cid) return say('Inserisci il Client ID.');
+  ls.cid = cid; ls.topics = $('topics').value;
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(48)));
+  ls.verifier = verifier;
+  const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  location = 'https://accounts.spotify.com/authorize?' + new URLSearchParams({
+    client_id: cid, response_type: 'code', redirect_uri: REDIRECT, scope: SCOPES,
+    code_challenge_method: 'S256', code_challenge: challenge });
+}
+
+async function token(params) {
+  const r = await fetch('https://accounts.spotify.com/api/token', { method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: ls.cid, ...params }) });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error_description || j.error || 'login fallito');
+  ls.access = j.access_token; ls.exp = Date.now() + (j.expires_in - 60) * 1000;
+  if (j.refresh_token) ls.refresh = j.refresh_token;
+}
+
+async function api(path, opts = {}, retry = true) {
+  if (Date.now() > +ls.exp) await token({ grant_type: 'refresh_token', refresh_token: ls.refresh });
+  const r = await fetch('https://api.spotify.com/v1' + path, { ...opts,
+    headers: { Authorization: 'Bearer ' + ls.access, 'Content-Type': 'application/json' } });
+  if (r.status === 401 && retry) { ls.exp = 0; return api(path, opts, false); }
+  if (r.status === 204 || r.status === 202) return null;
+  const txt = await r.text(); const j = txt ? JSON.parse(txt) : null;
+  if (!r.ok) throw new Error(j?.error?.message || 'Errore Spotify ' + r.status);
+  return j;
+}
+
+async function device() {
+  const { devices } = await api('/me/player/devices');
+  const d = devices.find(d => d.is_active) || devices.find(d => d.type === 'Smartphone') || devices[0];
+  if (!d) throw new Error('Apri l\'app Spotify sul telefono, poi riprova.');
+  return d.id;
+}
+
+async function buildMix() {
+  say('Preparo il mix…');
+  let tracks = (await api('/me/top/tracks?limit=50&time_range=short_term')).items;
+  if (tracks.length < 10) tracks = tracks.concat((await api('/me/tracks?limit=50')).items.map(i => i.track));
+  tracks = shuffle(tracks.filter(Boolean).map(t => t.uri));
+
+  const eps = [];
+  // Podcast che segui: l'ultimo episodio di ciascuno.
+  const shows = (await api('/me/shows?limit=20')).items;
+  for (const s of shows.slice(0, 5)) {
+    const e = (await api(`/shows/${s.show.id}/episodes?limit=1&market=from_token`)).items[0];
+    if (e) eps.push(e.uri);
+  }
+  // Argomenti scelti nelle impostazioni.
+  for (const q of (ls.topics || '').split(',').map(s => s.trim()).filter(Boolean)) {
+    const r = await api('/search?' + new URLSearchParams({ q, type: 'episode', market: 'IT', limit: 3 }));
+    eps.push(...r.episodes.items.filter(Boolean).map(e => e.uri));
+  }
+  return interleave(tracks.slice(0, 20), shuffle([...new Set(eps)]).slice(0, 8), TRACKS_PER_EPISODE);
+}
+
+async function startMix() {
+  try {
+    const list = await buildMix();
+    if (!list.length) return say('Nessun brano trovato sul tuo account.');
+    const id = await device();
+    await api(`/me/player/play?device_id=${id}`, { method: 'PUT', body: JSON.stringify({ uris: [list[0]] }) });
+    // shortcut: la coda di Spotify non si può svuotare via API, quindi un nuovo mix si aggiunge in fondo a quello vecchio.
+    for (const [i, uri] of list.slice(1).entries()) {
+      say(`Metto in coda ${i + 2} di ${list.length}…`);
+      await api(`/me/player/queue?device_id=${id}&uri=${encodeURIComponent(uri)}`, { method: 'POST' });
+    }
+    say(`Mix pronto: ${list.length} elementi. Puoi bloccare il telefono.`);
+    refresh();
+  } catch (e) { say(e.message); }
+}
+
+async function refresh() {
+  if (document.hidden || $('player').hidden) return;
+  try {
+    const p = await api('/me/player/currently-playing?additional_types=episode');
+    const it = p?.item;
+    if (!it) return;
+    const ep = it.type === 'episode';
+    $('kind').textContent = ep ? 'Podcast' : 'Musica';
+    $('title').textContent = it.name;
+    $('sub').textContent = ep ? it.show?.name : it.artists.map(a => a.name).join(', ');
+    window.playing = p.is_playing;
+  } catch (e) { say(e.message); }
+}
+
+async function act(fn) { try { await fn(); setTimeout(refresh, 700); } catch (e) { say(e.message); } }
+
+$('login').onclick = login;
+$('mix').onclick = startMix;
+$('next').onclick = () => act(() => api('/me/player/next', { method: 'POST' }));
+$('toggle').onclick = () => act(() => api('/me/player/' + (window.playing ? 'pause' : 'play'), { method: 'PUT' }));
+$('out').onclick = () => { $('player').hidden = true; $('setup').hidden = false; };
+$('ruri').textContent = REDIRECT;
+$('cid').value = ls.cid || '';
+$('topics').value = ls.topics || $('topics').value;
+setInterval(refresh, 5000);
+document.addEventListener('visibilitychange', refresh);
+
+(async () => {
+  const code = new URLSearchParams(location.search).get('code');
+  if (code) {
+    history.replaceState(null, '', REDIRECT);
+    try { await token({ grant_type: 'authorization_code', code, redirect_uri: REDIRECT, code_verifier: ls.verifier }); }
+    catch (e) { say(e.message); }
+  }
+  const ok = !!ls.refresh;
+  $('setup').hidden = ok; $('player').hidden = !ok;
+  refresh();
+})();
+}
+</script>
+</body>
+</html>
